@@ -1,0 +1,29 @@
+name: Chat disconnect
+on:
+  push:
+    branches: [main, fix/disconnessione-1411]
+    paths:
+      - server.py
+      - lmstudio_client.py
+      - tests/**
+      - requirements*.txt
+      - .github/workflows/chat-disconnect.yml
+  workflow_dispatch:
+jobs:
+  regression:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.12'
+          - os: windows-latest
+            python: '3.11'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements-test.txt
+      - run: python -m pytest -q -s tests/test_chat_disconnect.py tests/test_lmstudio_chat_paths.py tests/test_lmstudio_error_usage.py tests/test_lmstudio_chat_retry.py tests/test_lmstudio_context_overflow.py tests/test_lmstudio_ttl.py

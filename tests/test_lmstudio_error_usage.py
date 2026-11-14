@@ -32,8 +32,10 @@ async def _gateway(monkeypatch, handler, stream=False, after_heartbeat=False):
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream), base_url="http://fake") as client:
         monkeypatch.setattr(lmstudio_client, "get_client", lambda: client)
         payload = {"model": "lmstudio:gemma", "messages": [], "stream": stream}
+        async def receive():
+            await asyncio.Event().wait()
         req = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions",
-                       "headers": [], "query_string": b""})
+                       "headers": [], "query_string": b""}, receive)
         req._body = json.dumps(payload).encode()
         monkeypatch.setattr(req, "is_disconnected", AsyncMock(return_value=False))
         server._audit_init(req)

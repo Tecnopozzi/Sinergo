@@ -61,6 +61,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Optional
 
+import anyio
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -178,6 +179,46 @@ def _linux_memory_snapshot() -> Optional[dict[str, Any]]:
         return None
 
 
+def _windows_memory_snapshot() -> Optional[dict[str, Any]]:
+    # Senza psutil su Windows la RAM restava "unavailable" e Efesto rifiutava il nodo.
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        stato = _MemoryStatusEx()
+        stato.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stato)):
+            return None
+        total = int(stato.ullTotalPhys)
+        avail = int(stato.ullAvailPhys)
+        if total <= 0:
+            return None
+        used = max(0, total - avail)
+        return {
+            "total_bytes": total,
+            "available_bytes": avail,
+            "used_bytes": used,
+            "used_pct": round((used / total) * 100.0, 2),
+            "source": "win32",
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _system_memory_snapshot() -> dict[str, Any]:
     if psutil is not None:
         try:
@@ -194,6 +235,9 @@ def _system_memory_snapshot() -> dict[str, Any]:
     linux = _linux_memory_snapshot()
     if linux is not None:
         return linux
+    windows = _windows_memory_snapshot()
+    if windows is not None:
+        return windows
     return {
         "total_bytes": None,
         "available_bytes": None,
@@ -1951,32 +1995,34 @@ async def _lmstudio_chat_nonstream_call(
 
 
 async def _await_unless_client_gone(request: Request, aw: Any) -> Any:
-    """Esegue la coroutine chat; se il client HTTP chiude, cancella l'upstream.
+    """Race prefetch against ASGI disconnect, after the request body was read.
 
-    Senza questo, kill del banco (client/docker) lascia le POST verso llama-swap
-    aperte per minuti: pool saturo (503) e poi 429→502 sullo swap.
+    A blocking receive also works through BaseHTTPMiddleware, where the immediate
+    cancelled receive used by Request.is_disconnected() can miss the event.
     """
-    task = asyncio.create_task(aw)
-    try:
+    async def disconnected() -> None:
         while True:
-            if task.done():
-                return await task
-            if await request.is_disconnected():
-                logger.warning("chat_client_disconnected | cancelling upstream")
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-                raise LMStudioError(
-                    "client disconnected; upstream cancelled",
-                    status_code=499,
-                    error_kind="client_disconnected",
-                )
-            await asyncio.wait({task}, timeout=0.5)
-    except asyncio.CancelledError:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
-        raise
+            if (await request.receive())["type"] == "http.disconnect":
+                return
+
+    task = asyncio.create_task(aw)
+    watcher = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            return await task
+        await watcher
+        logger.warning("chat_client_disconnected | cancelling upstream")
+        raise LMStudioError(
+            "client disconnected; upstream cancelled",
+            status_code=499,
+            error_kind="client_disconnected",
+        )
+    finally:
+        with anyio.CancelScope(shield=True):
+            task.cancel()
+            watcher.cancel()
+            await asyncio.gather(task, watcher, return_exceptions=True)
 
 
 async def _lmstudio_chat_stream_call(
@@ -1988,19 +2034,21 @@ async def _lmstudio_chat_stream_call(
 ) -> AsyncIterator[dict[str, Any]]:
     """Chat stream LM Studio con retry transitorio e fallback senza tools."""
     try:
-        async for chunk in lmstudio_client.chat_stream(
+        async with contextlib.aclosing(lmstudio_client.chat_stream(
             lms_body, retry_meta=retry_meta, request=request
-        ):
-            yield chunk
+        )) as source:
+            async for chunk in source:
+                yield chunk
     except LMStudioError as exc:
         if _is_no_tools_error(exc) and lms_body.get("tools"):
             logger.warning("lmstudio_retry_no_tools_stream | model=%s | err=%s", model_id, exc)
             retry_body = {k: v for k, v in lms_body.items() if k not in ("tools", "tool_choice")}
             _mark_model_no_tools(model_id)
-            async for chunk in lmstudio_client.chat_stream(
+            async with contextlib.aclosing(lmstudio_client.chat_stream(
                 retry_body, retry_meta=retry_meta, request=request
-            ):
-                yield chunk
+            )) as source:
+                async for chunk in source:
+                    yield chunk
             return
         raise
 
@@ -3066,23 +3114,47 @@ async def chat_jobs_events(
     )
 
 
+class _ClosingStreamingResponse(StreamingResponse):
+    """Close generators even when ASGI send fails while they are suspended at yield."""
+
+    def __init__(self, content, *, source, **kwargs):
+        super().__init__(content, **kwargs)
+        self.source = source
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette cancels its task group on http.disconnect. Awaited cleanup
+            # must survive that cancellation, including HTTPX response.aclose().
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    # Headers can fail before body() has ever been entered.
+                    await self.source.aclose()
+
+
 async def _lmstudio_response(request: Request, source: AsyncIterator[bytes], media_type: str) -> Response:
     """Aspetta il primo corpo prima di impegnare lo status HTTP."""
     try:
-        first = await anext(source, b"")
-    except LMStudioError as exc:
-        return await _lmstudio_error_handler(request, exc)
+        # No StreamingResponse disconnect listener exists until this prefetch
+        # returns. Watch the client here too, including a long upstream prefill.
+        first = await _await_unless_client_gone(request, anext(source, b""))
+    except BaseException as exc:
+        with anyio.CancelScope(shield=True):
+            await source.aclose()
+        if isinstance(exc, LMStudioError):
+            return await _lmstudio_error_handler(request, exc)
+        raise
 
     async def body() -> AsyncIterator[bytes]:
-        try:
-            yield first
-            async for piece in source:
-                yield piece
-        finally:
-            await source.aclose()
+        yield first
+        async for piece in source:
+            yield piece
 
-    return StreamingResponse(
-        body(), media_type=media_type,
+    return _ClosingStreamingResponse(
+        body(), source=source, media_type=media_type,
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
@@ -3208,6 +3280,9 @@ async def chat_completions(
                         except StopAsyncIteration:
                             break
                     yield b"data: [DONE]\n\n"
+                except (asyncio.CancelledError, GeneratorExit):
+                    logger.warning("chat_client_disconnected_stream | cancelling upstream")
+                    raise
                 except LMStudioError as exc:
                     _audit_update(request, lmstudio_error=_lmstudio_error_audit(exc))
                     if not sent:
@@ -3216,12 +3291,14 @@ async def chat_completions(
                     yield f"data: {json.dumps(err)}\n\n".encode()
                     yield b"data: [DONE]\n\n"
                 finally:
-                    if pending is not None:
-                        pending.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await pending
-                    if aiter is not None:
-                        with contextlib.suppress(Exception):
+                    with anyio.CancelScope(shield=True):
+                        if pending is not None:
+                            pending.cancel()
+                            # A completed read may already have raised the error
+                            # (or StopAsyncIteration) handled above.
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await pending
+                        if aiter is not None:
                             await aiter.aclose()
                     _audit_update(
                         request,

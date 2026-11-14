@@ -807,9 +807,12 @@ async def chat(
     """Chat non-streaming: aggrega SSE upstream (idle timeout chiude TCP zombie)."""
     async with _chat_slot(request=request):
         chunks: list[dict[str, Any]] = []
-        async for chunk in _chat_stream_inner(body, timeout_s=timeout_s, retry_meta=retry_meta):
-            _touch_inflight_progress()
-            chunks.append(chunk)
+        async with contextlib.aclosing(
+            _chat_stream_inner(body, timeout_s=timeout_s, retry_meta=retry_meta)
+        ) as source:
+            async for chunk in source:
+                _touch_inflight_progress()
+                chunks.append(chunk)
         if not chunks:
             raise LMStudioError("LM Studio empty stream", status_code=502, error_kind="empty_stream")
         return _aggregate_stream_chunks(chunks)
@@ -824,9 +827,12 @@ async def chat_stream(
 ) -> AsyncIterator[dict[str, Any]]:
     """Chat streaming verso LM Studio con retry transitorio breve + cold-start (pre-stream)."""
     async with _chat_slot(request=request):
-        async for chunk in _chat_stream_inner(body, timeout_s=timeout_s, retry_meta=retry_meta):
-            _touch_inflight_progress()
-            yield _usage_from_timings(chunk)
+        async with contextlib.aclosing(
+            _chat_stream_inner(body, timeout_s=timeout_s, retry_meta=retry_meta)
+        ) as source:
+            async for chunk in source:
+                _touch_inflight_progress()
+                yield _usage_from_timings(chunk)
 
 
 async def _chat_stream_inner(
@@ -888,8 +894,9 @@ async def _chat_stream_inner(
     for t_attempt in range(transient_max):
         delay_s = _chat_transient_delay_for_attempt(t_attempt)
         try:
-            async for chunk in _stream_once():
-                yield chunk
+            async with contextlib.aclosing(_stream_once()) as source:
+                async for chunk in source:
+                    yield chunk
             if t_attempt > 0 and retry_meta is not None:
                 retry_meta.append({"phase": "transient", "recovered": True, "attempts": t_attempt + 1, "stream": True})
             return
@@ -958,8 +965,9 @@ async def _chat_stream_inner(
     loading_delay = _loading_retry_delay_s()
     for attempt in range(loading_max):
         try:
-            async for chunk in _stream_once():
-                yield chunk
+            async with contextlib.aclosing(_stream_once()) as source:
+                async for chunk in source:
+                    yield chunk
             if retry_meta is not None and (attempt > 0 or enter_loading_phase):
                 retry_meta.append({"phase": "loading", "recovered": True, "attempts": attempt + 1, "stream": True})
             return
