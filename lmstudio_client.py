@@ -541,9 +541,14 @@ def _kv_model_path(model: str) -> str:
     return f"/upstream/{quote(name, safe='')}"
 
 
-async def _kv_post(path: str, *, json_body: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _kv_post(
+    path: str,
+    *,
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
     try:
-        response = await get_client().post(path, json=json_body, timeout=60.0)
+        response = await get_client().post(path, json=json_body, timeout=timeout)
         if response.status_code >= 400:
             detail = _extract_error_detail(response)
             raise LMStudioError(
@@ -563,6 +568,27 @@ async def _kv_post(path: str, *, json_body: dict[str, Any] | None = None) -> dic
             status_code=502,
             error_kind="kv_connection",
         ) from exc
+
+
+async def nativo_post(
+    model: str,
+    path: str,
+    json_body: dict[str, Any],
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """POST a ``/upstream/<model>/<path>`` — stesso canale di ``/v1/kv/*``."""
+    if timeout is None:
+        timeout = (
+            float(config.LMSTUDIO_CHAT_TIMEOUT_S)
+            if path.rstrip("/").endswith("completion")
+            else 60.0
+        )
+    return await _kv_post(
+        _kv_model_path(model) + path,
+        json_body=json_body,
+        timeout=timeout,
+    )
 
 
 async def scalda_prefisso(

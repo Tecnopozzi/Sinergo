@@ -79,6 +79,28 @@ def test_logprobs_arrivano_a_llama_server():
     assert corpo == {"logprobs": True, "top_logprobs": 5}
 
 
+def test_logit_bias_arriva_a_llama_server():
+    """08/12: bivio — divieto sul token id ripreso, formato OpenAI map id->bias."""
+    req = schemas.ChatCompletionRequest(
+        model="lmstudio:qwen",
+        messages=[{"role": "user", "content": "x"}],
+        logit_bias={"248059": -100},
+    )
+    corpo: dict = {}
+    server._apply_parametri_llama(corpo, req)
+    assert corpo == {"logit_bias": {"248059": -100}}
+
+
+def test_senza_logit_bias_il_corpo_non_lo_contiene():
+    req = schemas.ChatCompletionRequest(
+        model="lmstudio:qwen", messages=[{"role": "user", "content": "x"}],
+    )
+    corpo: dict = {"temperature": 0.0}
+    server._apply_parametri_llama(corpo, req)
+    assert "logit_bias" not in corpo
+    assert corpo == {"temperature": 0.0}
+
+
 def test_logprobs_ricomposti_dai_chunk():
     import lmstudio_client
 

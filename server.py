@@ -1893,6 +1893,8 @@ _PARAMETRI_LLAMA = (
     # 12/10: decisori sul modello caricato (stile Jev) leggono le probabilita' dei token.
     "logprobs",
     "top_logprobs",
+    # 08/12: bivio — OpenAI map token_id -> bias, inoltrato a llama-server invariato.
+    "logit_bias",
 )
 
 _MSG_GRAMMAR_LMSTUDIO = (
@@ -2955,6 +2957,86 @@ async def kv_prefisso(req: KvPrefissoRequest, _ip: str = Depends(require_api_key
 async def kv_slot(req: KvSlotRequest, _ip: str = Depends(require_api_key)) -> dict[str, Any]:
     """Salva o ripristina lo slot 0 del llama-server scelto da llama-swap."""
     return await lmstudio_client.fotografia_slot(req.model, req.azione, req.nome)
+
+
+async def _proxy_nativo(request: Request, path: str) -> Response:
+    """Espone /completion|/tokenize|/detokenize via /upstream/<model>/… (stesso path KV).
+
+    Keep-alive whitespace ogni NON_STREAM_HEARTBEAT_INTERVAL_S: Cloudflare taglia
+    le connessioni silenziose; stesso schema di /v1/chat/completions non-stream.
+    """
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON object required")
+    model = payload.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise HTTPException(status_code=422, detail="model required")
+    body = {k: v for k, v in payload.items() if k != "model"}
+
+    heartbeat_interval = float(config.NON_STREAM_HEARTBEAT_INTERVAL_S or 10.0)
+    if heartbeat_interval <= 0:
+        heartbeat_interval = 10.0
+
+    async def with_hb() -> AsyncIterator[bytes]:
+        task = asyncio.create_task(lmstudio_client.nativo_post(model, path, body))
+        last_hb = time.monotonic()
+        sent = False
+        try:
+            while not task.done():
+                if await request.is_disconnected():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                    return
+                now = time.monotonic()
+                if now - last_hb >= heartbeat_interval:
+                    last_hb = now
+                    try:
+                        sent = True
+                        yield b" "
+                    except Exception:
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await task
+                        return
+                await asyncio.wait({task}, timeout=min(0.5, heartbeat_interval))
+            data = await task
+            yield json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except LMStudioError as exc:
+            if not sent:
+                raise
+            yield json.dumps(
+                {"error": {"message": str(exc), "type": exc.error_kind or "upstream_error"}},
+                ensure_ascii=False,
+            ).encode("utf-8")
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    return await _lmstudio_response(request, with_hb(), "application/json")
+
+
+@app.post("/completion")
+async def completion_nativo(request: Request, _ip: str = Depends(require_api_key)) -> Response:
+    """Completion nativa llama.cpp (prompt token-id, n_probs, cache_prompt, logit_bias)."""
+    return await _proxy_nativo(request, "/completion")
+
+
+@app.post("/tokenize")
+async def tokenize_nativo(request: Request, _ip: str = Depends(require_api_key)) -> Response:
+    """Tokenize nativo llama.cpp verso lo stesso upstream del modello."""
+    return await _proxy_nativo(request, "/tokenize")
+
+
+@app.post("/detokenize")
+async def detokenize_nativo(request: Request, _ip: str = Depends(require_api_key)) -> Response:
+    """Detokenize nativo llama.cpp verso lo stesso upstream del modello."""
+    return await _proxy_nativo(request, "/detokenize")
 
 
 @app.post("/v1/chat/jobs", response_model=ChatJobAcceptedResponse, status_code=202)
