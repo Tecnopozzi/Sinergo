@@ -4489,7 +4489,9 @@ async def openai_audio_transcriptions(
       - prompt: initial_prompt opzionale
       - response_format: json (default) | verbose_json | text | srt | vtt
     """
-    if config.VOCE_URL:
+    # Whisper interno (large-v3 su 3060) ha priorita' su VOCE_URL per lo STT;
+    # VOCE_URL resta per TTS e per STT solo se WHISPER_ENABLED=0.
+    if config.VOCE_URL and not config.WHISPER_ENABLED:
         return await _inoltra_voce_multipart(
             "/v1/audio/transcriptions",
             file,
@@ -4522,7 +4524,7 @@ async def openai_audio_translations(
     _ip: str = Depends(require_api_key),
 ):
     """Traduzione audio->inglese compatibile con OpenAI (Whisper task=translate)."""
-    if config.VOCE_URL:
+    if config.VOCE_URL and not config.WHISPER_ENABLED:
         return await _inoltra_voce_multipart(
             "/v1/audio/translations",
             file,
